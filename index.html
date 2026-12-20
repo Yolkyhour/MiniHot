@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>MiniHot 温控</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #0f1720; color: #e8eef5;
+    display: flex; flex-direction: column; align-items: center;
+    min-height: 100vh;
+  }
+  .card {
+    width: 100%; max-width: 420px;
+    background: #16212d; border-radius: 16px; padding: 20px;
+    box-shadow: 0 8px 30px rgba(0,0,0,.4);
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { font-size: 12px; color: #8aa0b5; margin-bottom: 16px; }
+  .temp {
+    font-size: 64px; font-weight: 700; text-align: center;
+    font-variant-numeric: tabular-nums; line-height: 1.1;
+  }
+  .temp small { font-size: 24px; color: #8aa0b5; font-weight: 400; }
+  .row { display: flex; gap: 10px; align-items: center; justify-content: center; margin: 10px 0; }
+  .pill {
+    padding: 4px 12px; border-radius: 999px; font-size: 13px;
+    background: #243447; color: #b9cadb;
+  }
+  .pill.on { background: #1e5b3a; color: #9df3c0; }
+  .pill.fault { background: #6b1f24; color: #ffb3b8; }
+  button {
+    border: 0; border-radius: 12px; padding: 14px 18px;
+    font-size: 16px; font-weight: 600; cursor: pointer;
+    background: #2a3b50; color: #e8eef5;
+    touch-action: manipulation;
+  }
+  button:active { transform: scale(.97); }
+  button.primary { background: #2e7d32; }
+  button.warn { background: #b54708; }
+  button.ghost { background: #243447; }
+  button:disabled { opacity: .4; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+  .setbar { display: flex; gap: 8px; margin-top: 14px; }
+  .setbar input {
+    flex: 1; font-size: 22px; text-align: center;
+    background: #0f1720; color: #e8eef5;
+    border: 1px solid #2a3b50; border-radius: 12px; padding: 8px;
+  }
+  .setbar button { padding: 14px 16px; }
+  .log {
+    margin-top: 14px; height: 110px; overflow: auto;
+    font-size: 12px; color: #8aa0b5; background: #0f1720;
+    border-radius: 10px; padding: 8px; white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>MiniHot 温控</h1>
+  <div class="sub">Web Bluetooth · 需 HTTPS 或 localhost</div>
+
+  <div class="temp"><span id="temp">--</span><small> ℃</small></div>
+  <div class="row">
+    <span class="pill" id="state">未连接</span>
+    <span class="pill" id="duty">duty --</span>
+  </div>
+
+  <div class="setbar">
+    <button id="btnMinus" class="ghost">−</button>
+    <input id="setpoint" type="number" value="60" min="0" max="150" step="1">
+    <button id="btnPlus" class="ghost">+</button>
+    <button id="btnSet" class="primary">设定</button>
+  </div>
+
+  <div class="grid">
+    <button id="btnConnect" class="primary">连接设备</button>
+    <button id="btnStart" class="primary" disabled>启动</button>
+    <button id="btnStop" class="warn" disabled>停止</button>
+    <button id="btnReset" class="ghost" disabled>清除故障</button>
+  </div>
+
+  <div class="log" id="log">还没有连接</div>
+</div>
+
+<script>
+const SERVICE  = '0000ffe0-0000-1000-8000-00805f9b34fb';
+const SETPOINT = '0000ffe1-0000-1000-8000-00805f9b34fb';
+const STATUS   = '0000ffe2-0000-1000-8000-00805f9b34fb';
+const COMMAND  = '0000ffe3-0000-1000-8000-00805f9b34fb';
+
+const $ = id => document.getElementById(id);
+let device, cmdChar, spChar;
+
+function log(msg) {
+  const el = $('log');
+  el.textContent = msg + '\n' + el.textContent.split('\n').slice(0, 6).join('\n');
+}
+
+function setConnected(ok) {
+  $('btnConnect').disabled = ok;
+  $('btnConnect').textContent = ok ? '已连接' : '连接设备';
+  ['btnStart','btnStop','btnReset','btnSet'].forEach(id => $(id).disabled = !ok);
+  if (!ok) {
+    $('state').textContent = '未连接';
+    $('state').className = 'pill';
+    $('duty').textContent = 'duty --';
+  }
+}
+
+async function connect() {
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SERVICE] }]
+    });
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    spChar  = await svc.getCharacteristic(SETPOINT);
+    const stChar = await svc.getCharacteristic(STATUS);
+    cmdChar = await svc.getCharacteristic(COMMAND);
+
+    await stChar.startNotifications();
+    stChar.addEventListener('characteristicvaluechanged', onStatus);
+
+    setConnected(true);
+    log('已连接 ' + (device.name || 'MiniHot'));
+  } catch (e) {
+    log('连接失败: ' + e.message);
+  }
+}
+
+function onDisconnected() {
+  setConnected(false);
+  log('已断开');
+}
+
+function onStatus(e) {
+  const dv = e.target.value;
+  if (dv.byteLength < 8) return;
+  const temp  = dv.getFloat32(0, true);
+  const duty  = dv.getUint16(4, true) / 10;
+  const state = dv.getUint8(6);
+  const flags = dv.getUint8(7);
+
+  $('temp').textContent = temp.toFixed(2);
+  $('duty').textContent = 'duty ' + duty.toFixed(1) + '%';
+
+  const stateEl = $('state');
+  if (state === 1) { stateEl.textContent = '运行'; stateEl.className = 'pill on'; }
+  else if (state === 2) { stateEl.textContent = '故障'; stateEl.className = 'pill fault'; }
+  else { stateEl.textContent = '空闲'; stateEl.className = 'pill'; }
+
+  if (flags) log('故障标志: ' + flags.toString(2));
+}
+
+async function writeSetpoint() {
+  const val = Math.max(0, Math.min(150, parseFloat($('setpoint').value) || 0));
+  $('setpoint').value = val;
+  await spChar.writeValue(new Float32Array([val]));
+  log('设定 ' + val + ' ℃');
+}
+
+async function send(cmd, label) {
+  await cmdChar.writeValue(new Uint8Array([cmd]));
+  log(label);
+}
+
+$('btnConnect').onclick = connect;
+$('btnStart').onclick = () => send(1, '启动');
+$('btnStop').onclick = () => send(0, '停止');
+$('btnReset').onclick = () => send(2, '清除故障');
+$('btnSet').onclick = () => writeSetpoint().catch(e => log(e.message));
+$('btnMinus').onclick = () => { $('setpoint').value = parseFloat($('setpoint').value) - 1; };
+$('btnPlus').onclick = () => { $('setpoint').value = parseFloat($('setpoint').value) + 1; };
+</script>
+</body>
+</html>
